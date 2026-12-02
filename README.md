@@ -119,6 +119,8 @@ Turn it off with `public-feed: false`, `--no-public-feed` or `DRIFT_GUARD_OFFLIN
 You can subscribe to the same feed in any feed reader:
 <https://hub.rssa.getvda.ai/network/@getvda-mcp-drift-observa-e131.atom>
 
+Or get the daily digest on Telegram: <https://t.me/mcp_drift_alerts>
+
 ## What it can't see
 
 It compares **declarations**, not behaviour. A server that keeps its tool list byte-identical while changing what the
