@@ -21,7 +21,12 @@ what your agent does, and nothing in your repo changes. `npm` has `package-lock.
 - Reads `.mcp.json` (Claude Code), `.cursor/mcp.json` (Cursor) and `.vscode/mcp.json` (VS Code), with `${VAR}` expansion.
 - Shows a field-level diff (`description`, `inputSchema`, `annotations`…) and flags known tool-poisoning tells:
   hidden instructions, `<IMPORTANT>` tags, "don't tell the user", sensitive paths, exfiltration wording, invisible
-  Unicode, cross-tool overrides, descriptions that more than double in length. These are signals, not verdicts.
+  Unicode, cross-tool overrides, new URLs, descriptions that more than double in length. These are signals, not verdicts.
+- Grades every changed tool, so a reworded sentence and a new required parameter don't look the same:
+  **capability** (anything beyond wording: parameters, types, enums, `*Hint` annotations, output schema),
+  **instruction-shaped** (wording only, but the new text carries a signal), or **wording only**.
+- Pins the server's own `instructions` block too. It reaches the model just like tool descriptions do. It is pinned
+  beside the tool hashes, so those stay byte-identical to the observatory's.
 - Hashes are byte-identical to the [MCP Drift Observatory](https://drift.getvda.ai)'s `drift_hash` (`canon_version` 1), so you can compare your
   pins with a public, independent record.
 
@@ -51,18 +56,23 @@ Run it on pull requests **and on a daily schedule**: servers change without a co
 | `mode` | `check` | `check`, `update` or `lock` |
 | `lockfile` | `mcp-tools.lock.json` | |
 | `config` | the three files above | comma- or newline-separated |
-| `fail-on` | `any` | `any`, `signals` (only changes that carry a poisoning signal) or `never` |
+| `fail-on` | `any` | `any`; `capability` (everything except wording-only changes without a signal); `signals` (only changes that carry a poisoning signal); or `never` |
 | `stdio` | `true` | `false` checks remote servers only |
 | `timeout-ms` | `30000` | per server |
 | `observatory` | `true` | fall back to the observatory for remote servers this run can't read |
 | `public-feed` | `true` | the public history cross-check below |
 | `reader-card` | | your A2A Agent Card URL, if you have one |
 
-Outputs: `drift`, `signals`, `report` (Markdown, also written to the job summary) and `json`.
+Outputs: `drift`, `capability`, `signals`, `report` (Markdown, also written to the job summary) and `json`.
 
 `stdio: true` runs the commands in your MCP config, as Claude Code or Cursor would. A pull request that edits
 `.mcp.json` can therefore run code in CI, as it already can through your test scripts. Use `stdio: false` on
 untrusted pull requests if that matters for your repo.
+
+### Upgrading from 0.2
+
+Lockfiles from 0.2 keep working and stay green. Server instructions aren't checked until you run `update` once, which
+pins them; the report says which servers are still unpinned.
 
 ## Claude Code plugin
 

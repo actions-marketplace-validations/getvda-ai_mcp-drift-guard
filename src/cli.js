@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { hashTools } from "./canon.js";
 import { VERSION } from "./probe.js";
 import { observe } from "./observatory.js";
-import { report, run } from "./run.js";
+import { report, run, shouldFail } from "./run.js";
 
 const HELP = `mcp-drift-guard ${VERSION}: a lockfile for the tools your MCP servers declare.
 
@@ -20,7 +20,7 @@ Options:
   --server <name>        only this server (repeatable)
   --no-stdio             do not start stdio servers
   --timeout <ms>         per server, default 30000
-  --fail-on <any|signals|never>   default any
+  --fail-on <any|capability|signals|never>   default any (capability: not on wording-only changes)
   --no-observatory       don't fall back to the observatory for remote servers this run can't read
                          (the fallback sends each such server's origin + path, never query, headers or credentials)
   --no-public-feed       skip the cross-check against the signed observatory feed
@@ -51,9 +51,7 @@ function parse(argv) {
 
 export function exitCode(r, failOn) {
   if (r.error) return 2;
-  if (failOn === "never") return 0;
-  if (failOn === "signals") return r.signals.length ? 1 : 0;
-  return r.mode === "check" && r.drift ? 1 : 0;
+  return shouldFail(r, failOn) ? 1 : 0;
 }
 
 async function hook(o) {

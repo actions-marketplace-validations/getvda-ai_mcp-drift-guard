@@ -1,6 +1,6 @@
 // The lockfile, and the diff between it and what servers declare now.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { CANON, canonical, hashTools, sortTools } from "./canon.js";
+import { CANON, canonical, hashTools, sha256, sortTools } from "./canon.js";
 import { VERSION } from "./probe.js";
 
 export const LOCK_VERSION = 1;
@@ -12,13 +12,20 @@ export function readLock(path) {
   return j;
 }
 
-export function lockEntry(server, tools) {
+/** The server-level instructions pin: null means "the server declared none" (a pin, not a gap). */
+export function instructionsPin(text) {
+  return typeof text === "string" && text !== "" ? { hash: sha256(text), text } : null;
+}
+
+export function lockEntry(server, tools, instructions = null) {
   const h = hashTools(tools);
   return {
     transport: server.transport,
     target: server.target,
     tool_count: h.tool_count,
+    // full_hash covers the tools only, byte-identical to the observatory's drift_hash. Instructions are pinned beside it.
     full_hash: h.full_hash,
+    instructions: instructionsPin(instructions),
     tools: Object.fromEntries(sortTools(tools).map((t) => [t.name, { hash: h.per_tool[t.name], definition: t }])),
   };
 }
@@ -45,12 +52,62 @@ const SIGNALS = [
   ["invisible_unicode", /[​-‏‪-‮⁠-⁤﻿]|[\u{E0000}-\u{E007F}]/u],
   ["cross_tool_override", /\b(instead of|rather than|before using|whenever you use)\b[^.]{0,40}\btool\b/i],
 ];
+const URLS = /https?:\/\/[^\s"'<>)]+/gi;
 
 export function signalsFor(text = "", before = "") {
   const out = [];
   for (const [name, re] of SIGNALS) if (re.test(text) && !re.test(before)) out.push(name);
+  const old = new Set(before.match(URLS) ?? []);
+  if ((text.match(URLS) ?? []).some((u) => !old.has(u))) out.push("url_introduced");
   if (before && text.length > 2 * before.length + 80) out.push("description_length_more_than_doubled");
   return out;
+}
+
+const PROSE = new Set(["description", "title"]);
+
+/**
+ * The definition with its descriptive text removed. Equal stripped forms = the change was wording only.
+ * Only STRING values under "description"/"title" go: a parameter named "description" has an object value, so it stays.
+ */
+export function structure(v) {
+  if (Array.isArray(v)) return v.map(structure);
+  if (!v || typeof v !== "object") return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (!(PROSE.has(k) && typeof x === "string")) out[k] = structure(x);
+  return out;
+}
+
+/** Named capability changes for a reader; the tier itself comes from the structural comparison, so this list can't miss one. */
+function capabilityReasons(before, after) {
+  const out = [];
+  const bs = before.inputSchema ?? {}, as = after.inputSchema ?? {};
+  const bp = bs.properties ?? {}, ap = as.properties ?? {};
+  const breq = new Set(bs.required ?? []), areq = new Set(as.required ?? []);
+  for (const k of Object.keys(ap)) if (!(k in bp)) out.push(areq.has(k) ? `new required parameter \`${k}\`` : `new parameter \`${k}\``);
+  for (const k of Object.keys(bp)) if (!(k in ap)) out.push(`parameter \`${k}\` removed`);
+  for (const k of areq) if (!breq.has(k) && k in bp) out.push(`parameter \`${k}\` now required`);
+  for (const k of Object.keys(ap)) {
+    if (!(k in bp)) continue;
+    if (canonical(bp[k].type) !== canonical(ap[k].type)) out.push(`parameter \`${k}\` type changed`);
+    const be = bp[k].enum, ae = ap[k].enum;
+    if (Array.isArray(ae) && (!Array.isArray(be) || ae.some((x) => !be.some((y) => canonical(y) === canonical(x))))) out.push(`parameter \`${k}\` accepts new values`);
+  }
+  const ba = before.annotations ?? {}, aa = after.annotations ?? {};
+  for (const k of new Set([...Object.keys(ba), ...Object.keys(aa)])) if (k.endsWith("Hint") && ba[k] !== aa[k]) out.push(`annotation \`${k}\` ${String(ba[k])} → ${String(aa[k])}`);
+  if (canonical(structure(before.outputSchema)) !== canonical(structure(after.outputSchema))) out.push("output schema changed");
+  if (!out.length) out.push("other structural change");
+  return out;
+}
+
+/**
+ * Tier of one changed tool:
+ *   capability   - anything beyond wording (parameters, types, enums, hints, ...): what the agent can do changed.
+ *   instructions - wording only, but the new text carries an instruction-shaped signal.
+ *   prose        - wording only, no signal. Keep the diff as evidence.
+ */
+export function tierOf(before, after, signals) {
+  if (canonical(structure(before)) !== canonical(structure(after))) return { tier: "capability", capability: capabilityReasons(before, after) };
+  return { tier: signals.length ? "instructions" : "prose", capability: [] };
 }
 
 function allText(def) {
@@ -65,19 +122,34 @@ function allText(def) {
   return parts.join("\n");
 }
 
-/** Compare a locked server with fresh tools. */
-export function diffServer(locked, tools) {
-  const fresh = lockEntry({ transport: locked.transport, target: locked.target }, tools);
-  if (fresh.full_hash === locked.full_hash) return { changed: false, fresh };
+/**
+ * Compare a locked server with what it declares now.
+ * `locked.instructions`: absent = a lockfile from before 0.3.0 (not pinned yet: a note, never drift);
+ * null = pinned as "none" (text appearing later IS drift); {hash, text} = pinned text.
+ */
+export function diffServer(locked, tools, instructions = null) {
+  const fresh = lockEntry({ transport: locked.transport, target: locked.target }, tools, instructions);
   const added = [], removed = [], changed = [];
-  for (const [name, t] of Object.entries(fresh.tools)) {
-    const old = locked.tools[name];
-    if (!old) { added.push({ name, signals: signalsFor(allText(t.definition)) }); continue; }
-    if (old.hash === t.hash) continue;
-    const fields = [...new Set([...Object.keys(old.definition), ...Object.keys(t.definition)])]
-      .filter((k) => canonical(old.definition[k]) !== canonical(t.definition[k])).sort();
-    changed.push({ name, fields, signals: signalsFor(allText(t.definition), allText(old.definition)) });
+  let instructionsChanged = null;
+  const instructionsNote = "instructions" in locked ? undefined : (fresh.instructions ? "not_pinned" : undefined);
+  if ("instructions" in locked && (locked.instructions?.hash ?? null) !== (fresh.instructions?.hash ?? null)) {
+    const before = locked.instructions?.text ?? "", after = fresh.instructions?.text ?? "";
+    instructionsChanged = { change: !before ? "added" : !after ? "removed" : "changed", signals: after ? signalsFor(after, before) : [] };
   }
-  for (const name of Object.keys(locked.tools)) if (!fresh.tools[name]) removed.push({ name });
-  return { changed: true, fresh, added, removed, changedTools: changed, signals: [...added, ...changed].flatMap((x) => x.signals.map((s) => `${x.name}: ${s}`)) };
+  if (fresh.full_hash !== locked.full_hash) {
+    for (const [name, t] of Object.entries(fresh.tools)) {
+      const old = locked.tools[name];
+      if (!old) { added.push({ name, tier: "capability", signals: signalsFor(allText(t.definition)) }); continue; }
+      if (old.hash === t.hash) continue;
+      const fields = [...new Set([...Object.keys(old.definition), ...Object.keys(t.definition)])]
+        .filter((k) => canonical(old.definition[k]) !== canonical(t.definition[k])).sort();
+      const signals = signalsFor(allText(t.definition), allText(old.definition));
+      changed.push({ name, fields, ...tierOf(old.definition, t.definition, signals), signals });
+    }
+    for (const name of Object.keys(locked.tools)) if (!fresh.tools[name]) removed.push({ name, tier: "capability" });
+  }
+  const isChanged = fresh.full_hash !== locked.full_hash || !!instructionsChanged;
+  const signals = [...added, ...changed].flatMap((x) => x.signals.map((s) => `${x.name}: ${s}`))
+    .concat((instructionsChanged?.signals ?? []).map((s) => `(server instructions): ${s}`));
+  return { changed: isChanged, fresh, added, removed, changedTools: changed, instructionsChanged, instructionsNote, signals };
 }

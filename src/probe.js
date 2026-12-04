@@ -1,7 +1,7 @@
 // Ask an MCP server for its declared tools: Streamable HTTP, legacy SSE, or stdio.
 import { spawn } from "node:child_process";
 
-export const VERSION = "0.2.1";
+export const VERSION = "0.3.0";
 const CLIENT = { name: "mcp-drift-guard", version: VERSION };
 const PROTOCOL = "2025-06-18";
 
@@ -60,7 +60,9 @@ async function listAll(call) {
     cursor = r?.nextCursor;
     if (!cursor) break;
   }
-  return { tools, serverInfo: init?.serverInfo, protocol: init?.protocolVersion };
+  // The server-level instructions block reaches the model like tool descriptions do (0.3.0).
+  const instructions = typeof init?.instructions === "string" && init.instructions !== "" ? init.instructions : null;
+  return { tools, instructions, serverInfo: init?.serverInfo, protocol: init?.protocolVersion };
 }
 
 async function probeHttp(server, timeoutMs) {

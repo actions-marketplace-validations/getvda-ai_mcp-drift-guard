@@ -1,6 +1,6 @@
 // GitHub Action entry point. No @actions/* dependency: inputs, outputs and summary via the documented env files.
 import { appendFileSync } from "node:fs";
-import { report, run } from "./run.js";
+import { report, run, shouldFail } from "./run.js";
 
 const input = (name, def = "") => {
   const v = process.env[`INPUT_${name.replace(/ /g, "_").toUpperCase()}`];
@@ -26,14 +26,15 @@ async function main() {
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
   output("drift", String(!!r.drift));
   output("signals", (r.signals ?? []).join("\n"));
+  output("capability", String(!!r.capability));
   output("report", md);
   output("json", JSON.stringify(r));
   if (r.error) { console.log(`::error::${esc(r.error)}`); process.exit(1); }
   for (const x of r.results.filter((y) => ["drifted", "unlocked"].includes(y.status)))
-    console.log(`::${failOn === "never" ? "warning" : "error"} file=${lockfile},title=MCP tool drift: ${x.name}::${esc(x.status === "unlocked" ? "server is not in the lockfile" : [...x.added.map((t) => `added ${t.name}`), ...x.removed.map((t) => `removed ${t.name}`), ...x.changedTools.map((t) => `changed ${t.name} (${t.fields.join(", ")})`)].join("; "))}`);
+    console.log(`::${failOn === "never" ? "warning" : "error"} file=${lockfile},title=MCP tool drift: ${x.name}::${esc(x.status === "unlocked" ? "server is not in the lockfile" : [...(x.instructionsChanged ? [`server instructions ${x.instructionsChanged.change}`] : []), ...x.added.map((t) => `added ${t.name}`), ...x.removed.map((t) => `removed ${t.name}`), ...x.changedTools.map((t) => `changed ${t.name} (${t.fields.join(", ")}; ${t.tier === "capability" ? "capability" : "wording only"})`)].join("; "))}`);
   for (const x of r.results.filter((y) => ["unreachable", "auth_required"].includes(y.status)))
     console.log(`::warning title=MCP server not checked: ${x.name}::${esc(x.error ?? x.status)}`);
-  const fail = failOn === "never" ? false : failOn === "signals" ? r.signals.length > 0 : mode === "check" && r.drift;
+  const fail = shouldFail(r, failOn);
   process.exit(fail ? 1 : 0);
 }
 
