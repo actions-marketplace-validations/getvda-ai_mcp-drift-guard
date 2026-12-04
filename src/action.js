@@ -30,11 +30,12 @@ async function main() {
   output("report", md);
   output("json", JSON.stringify(r));
   if (r.error) { console.log(`::error::${esc(r.error)}`); process.exit(1); }
+  const fail = shouldFail(r, failOn);
+  // An annotation is an error only when this run fails; otherwise (never, or a change below the fail-on bar) a warning.
   for (const x of r.results.filter((y) => ["drifted", "unlocked"].includes(y.status)))
-    console.log(`::${failOn === "never" ? "warning" : "error"} file=${lockfile},title=MCP tool drift: ${x.name}::${esc(x.status === "unlocked" ? "server is not in the lockfile" : [...(x.instructionsChanged ? [`server instructions ${x.instructionsChanged.change}`] : []), ...x.added.map((t) => `added ${t.name}`), ...x.removed.map((t) => `removed ${t.name}`), ...x.changedTools.map((t) => `changed ${t.name} (${t.fields.join(", ")}; ${t.tier === "capability" ? "capability" : "wording only"})`)].join("; "))}`);
+    console.log(`::${fail ? "error" : "warning"} file=${lockfile},title=MCP tool drift: ${x.name}::${esc(x.status === "unlocked" ? "server is not in the lockfile" : [...(x.instructionsChanged ? [`server instructions ${x.instructionsChanged.change}`] : []), ...x.added.map((t) => `added ${t.name}`), ...x.removed.map((t) => `removed ${t.name}`), ...x.changedTools.map((t) => `changed ${t.name} (${t.fields.join(", ")}; ${t.tier === "capability" ? "capability" : "wording only"})`)].join("; "))}`);
   for (const x of r.results.filter((y) => ["unreachable", "auth_required"].includes(y.status)))
     console.log(`::warning title=MCP server not checked: ${x.name}::${esc(x.error ?? x.status)}`);
-  const fail = shouldFail(r, failOn);
   process.exit(fail ? 1 : 0);
 }
 

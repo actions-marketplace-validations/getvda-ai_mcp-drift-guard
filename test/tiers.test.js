@@ -103,3 +103,13 @@ test("structure() keeps parameter names, drops descriptive text", () => {
   const s = structure({ description: "x", inputSchema: { properties: { description: { type: "string", description: "d" } } } });
   assert.deepEqual(s, { inputSchema: { properties: { description: { type: "string" } } } });
 });
+
+test("a malformed schema is a capability change, never a crash", async () => {
+  const { tierOf } = await import("../src/lock.js");
+  const before = { name: "t", inputSchema: { type: "object", properties: { x: { type: "string" } }, required: ["x"] } };
+  for (const after of [
+    { name: "t", inputSchema: { type: "object", properties: { x: null } } },
+    { name: "t", inputSchema: { type: "object", properties: "x", required: "x" } },
+    { name: "t", inputSchema: null, annotations: "x" },
+  ]) assert.equal(tierOf(before, after, []).tier, "capability");
+});

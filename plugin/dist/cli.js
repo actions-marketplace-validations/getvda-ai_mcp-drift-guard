@@ -7712,19 +7712,20 @@ function structure(v) {
 }
 function capabilityReasons(before, after) {
   const out = [];
-  const bs = before.inputSchema ?? {}, as = after.inputSchema ?? {};
-  const bp = bs.properties ?? {}, ap = as.properties ?? {};
-  const breq = new Set(bs.required ?? []), areq = new Set(as.required ?? []);
+  const obj = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  const bs = obj(before.inputSchema), as = obj(after.inputSchema);
+  const bp = obj(bs.properties), ap = obj(as.properties);
+  const breq = new Set(Array.isArray(bs.required) ? bs.required : []), areq = new Set(Array.isArray(as.required) ? as.required : []);
   for (const k of Object.keys(ap)) if (!(k in bp)) out.push(areq.has(k) ? `new required parameter \`${k}\`` : `new parameter \`${k}\``);
   for (const k of Object.keys(bp)) if (!(k in ap)) out.push(`parameter \`${k}\` removed`);
   for (const k of areq) if (!breq.has(k) && k in bp) out.push(`parameter \`${k}\` now required`);
   for (const k of Object.keys(ap)) {
     if (!(k in bp)) continue;
-    if (canonical(bp[k].type) !== canonical(ap[k].type)) out.push(`parameter \`${k}\` type changed`);
-    const be = bp[k].enum, ae = ap[k].enum;
+    if (canonical(obj(bp[k]).type) !== canonical(obj(ap[k]).type)) out.push(`parameter \`${k}\` type changed`);
+    const be = obj(bp[k]).enum, ae = obj(ap[k]).enum;
     if (Array.isArray(ae) && (!Array.isArray(be) || ae.some((x) => !be.some((y) => canonical(y) === canonical(x))))) out.push(`parameter \`${k}\` accepts new values`);
   }
-  const ba = before.annotations ?? {}, aa = after.annotations ?? {};
+  const ba = obj(before.annotations), aa = obj(after.annotations);
   for (const k of /* @__PURE__ */ new Set([...Object.keys(ba), ...Object.keys(aa)])) if (k.endsWith("Hint") && ba[k] !== aa[k]) out.push(`annotation \`${k}\` ${String(ba[k])} \u2192 ${String(aa[k])}`);
   if (canonical(structure(before.outputSchema)) !== canonical(structure(after.outputSchema))) out.push("output schema changed");
   if (!out.length) out.push("other structural change");
