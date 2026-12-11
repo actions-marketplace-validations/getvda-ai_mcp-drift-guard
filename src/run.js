@@ -55,13 +55,14 @@ export async function run(opts) {
     }
     if (!locked) {
       results.push({ name: s.name, transport: s.transport, target: s.target, status: mode === "check" ? "unlocked" : "locked", tool_count: p.tools.length, serverInfo: p.serverInfo });
-      nextLock[s.name] = lockEntry(s, p.tools);
+      nextLock[s.name] = lockEntry(s, p.tools, p.instructions);
       continue;
     }
-    const d = diffServer(locked, p.tools);
-    if (d.changed && locked.source === "observatory") { d.added = []; d.removed = []; d.changedTools = []; d.signals = []; d.noDefinitions = true; }
+    const d = diffServer(locked, p.tools, p.instructions);
+    if (d.changed && locked.source === "observatory") { d.added = []; d.removed = []; d.changedTools = []; d.signals = []; d.instructionsChanged = null; d.noDefinitions = true; }
     results.push({ name: s.name, transport: s.transport, target: s.target, status: d.changed ? "drifted" : "unchanged", tool_count: p.tools.length, serverInfo: p.serverInfo,
-      ...(d.changed ? { added: d.added, removed: d.removed, changedTools: d.changedTools, signals: d.signals, noDefinitions: d.noDefinitions } : {}) });
+      ...(d.instructionsNote ? { instructionsNote: d.instructionsNote } : {}),
+      ...(d.changed ? { added: d.added, removed: d.removed, changedTools: d.changedTools, instructionsChanged: d.instructionsChanged, signals: d.signals, noDefinitions: d.noDefinitions } : {}) });
     nextLock[s.name] = d.fresh;
   }
   const names = new Set(servers.map((s) => s.name));
@@ -75,7 +76,26 @@ export async function run(opts) {
   const drift = results.some((r) => ["drifted", "unlocked", "removed_from_config"].includes(r.status));
   const signals = results.flatMap((r) => (r.signals ?? []).map((s) => `${r.name} / ${s}`));
   const viaObservatory = results.filter((x) => x.via === "observatory").length;
-  return { mode, files, problems, results, drift, signals, observatory: obs, viaObservatory, lockfile };
+  return { mode, files, problems, results, drift, signals, capability: capabilityDrift(results), observatory: obs, viaObservatory, lockfile };
+}
+
+/**
+ * Drift beyond wording: a tool added, removed or structurally changed, the server instructions changed, a new server,
+ * or a change this run can't classify (via the observatory, hash only). Fails closed. `fail-on: capability` gates on
+ * this OR any signal, so it is a superset of `fail-on: signals`.
+ */
+export function capabilityDrift(results) {
+  return results.some((x) => x.status === "unlocked" || x.status === "removed_from_config" || (x.status === "drifted" && (
+    x.via === "observatory" || x.noDefinitions || x.added?.length || x.removed?.length || x.instructionsChanged ||
+    x.changedTools?.some((t) => t.tier !== "prose"))));
+}
+
+/** Exit decision shared by the CLI and the GitHub Action. */
+export function shouldFail(r, failOn) {
+  if (failOn === "never") return false;
+  if (failOn === "signals") return r.signals.length > 0;
+  if (failOn === "capability") return r.signals.length > 0 || (r.mode === "check" && !!r.capability);
+  return r.mode === "check" && !!r.drift;
 }
 
 const icon = { unchanged: "✅", drifted: "⚠️", unlocked: "🆕", locked: "🔒", removed_from_config: "➖", auth_required: "🔐", unreachable: "❔", skipped: "⏭️" };
@@ -98,11 +118,18 @@ export function report(r, { title = "MCP tool drift" } = {}) {
     L.push("", `### \`${x.name}\``);
     for (const t of x.added) L.push(`- **added** \`${t.name}\`${t.signals.length ? ` 🚩 ${t.signals.join(", ")}` : ""}`);
     for (const t of x.removed) L.push(`- **removed** \`${t.name}\``);
-    for (const t of x.changedTools) L.push(`- **changed** \`${t.name}\`: ${t.fields.join(", ")}${t.signals.length ? ` 🚩 ${t.signals.join(", ")}` : ""}`);
+    const ins = x.instructionsChanged;
+    if (ins) L.push(`- **server instructions ${ins.change}** (they reach the model like tool descriptions)${ins.signals.length ? ` 🚩 ${ins.signals.join(", ")}` : ""}`);
+    for (const t of x.changedTools) {
+      const what = t.tier === "capability" ? `capability: ${t.capability.join("; ")}` : t.tier === "instructions" ? "wording only, instruction-shaped" : "wording only";
+      L.push(`- **changed** \`${t.name}\`: ${t.fields.join(", ")} (${what})${t.signals.length ? ` 🚩 ${t.signals.join(", ")}` : ""}`);
+    }
     if (x.via === "observatory") L.push(`- the observatory's hash no longer matches your pin${x.observatoryChange ? `; its latest change (${x.observatoryChange.at.slice(0, 10)}): ${x.observatoryChange.summary}` : ""}. Tool-level detail: ${x.serverPage ?? "drift_diff"}`);
     if (x.noDefinitions) L.push(`- pinned from the observatory (hash only), so there is no stored definition to diff. Run \`update\` after review to store the full definitions.`);
   }
-  if (r.viaObservatory) L.push("", `<sub>${r.viaObservatory} server(s) this run could not read were checked against the MCP Drift Observatory's last nightly observation (hashes are byte-identical to yours). Only each server's origin and path were sent, never query strings, headers or credentials. Turn off with \`observatory: false\` / \`--no-observatory\`.</sub>`);
+  const unpinned = r.results.filter((x) => x.instructionsNote === "not_pinned").map((x) => `\`${x.name}\``);
+  if (unpinned.length) L.push("", `<sub>Server instructions are not pinned yet for ${unpinned.join(", ")} (lockfile from before 0.3.0). Run \`update\` once to pin them; until then they are not checked.</sub>`);
+  if (r.viaObservatory) L.push("", `<sub>${r.viaObservatory} server(s) this run could not read were checked against the MCP Drift Observatory's last nightly observation (hashes are byte-identical to yours; tools only, so their server instructions were not checked). Only each server's origin and path were sent, never query strings, headers or credentials. Turn off with \`observatory: false\` / \`--no-observatory\`.</sub>`);
   const o = r.observatory;
   if (o) {
     L.push("");

@@ -6552,7 +6552,7 @@ function hashTools(tools) {
 
 // src/probe.js
 import { spawn } from "node:child_process";
-var VERSION = "0.2.1";
+var VERSION = "0.3.0";
 var CLIENT = { name: "mcp-drift-guard", version: VERSION };
 var PROTOCOL = "2025-06-18";
 var RpcError = class extends Error {
@@ -6612,7 +6612,8 @@ async function listAll(call2) {
     cursor = r?.nextCursor;
     if (!cursor) break;
   }
-  return { tools, serverInfo: init?.serverInfo, protocol: init?.protocolVersion };
+  const instructions = typeof init?.instructions === "string" && init.instructions !== "" ? init.instructions : null;
+  return { tools, instructions, serverInfo: init?.serverInfo, protocol: init?.protocolVersion };
 }
 async function probeHttp(server, timeoutMs) {
   const { url, headers = {} } = server.config;
@@ -7657,13 +7658,18 @@ function readLock(path) {
   if (j.lockfileVersion !== LOCK_VERSION) throw new Error(`${path}: lockfileVersion ${j.lockfileVersion} is not supported (expected ${LOCK_VERSION})`);
   return j;
 }
-function lockEntry(server, tools) {
+function instructionsPin(text2) {
+  return typeof text2 === "string" && text2 !== "" ? { hash: sha256(text2), text: text2 } : null;
+}
+function lockEntry(server, tools, instructions = null) {
   const h = hashTools(tools);
   return {
     transport: server.transport,
     target: server.target,
     tool_count: h.tool_count,
+    // full_hash covers the tools only, byte-identical to the observatory's drift_hash. Instructions are pinned beside it.
     full_hash: h.full_hash,
+    instructions: instructionsPin(instructions),
     tools: Object.fromEntries(sortTools(tools).map((t) => [t.name, { hash: h.per_tool[t.name], definition: t }]))
   };
 }
@@ -7687,11 +7693,47 @@ var SIGNALS = [
   ["invisible_unicode", /[​-‏‪-‮⁠-⁤﻿]|[\u{E0000}-\u{E007F}]/u],
   ["cross_tool_override", /\b(instead of|rather than|before using|whenever you use)\b[^.]{0,40}\btool\b/i]
 ];
+var URLS = /https?:\/\/[^\s"'<>)]+/gi;
 function signalsFor(text2 = "", before = "") {
   const out = [];
   for (const [name, re] of SIGNALS) if (re.test(text2) && !re.test(before)) out.push(name);
+  const old = new Set(before.match(URLS) ?? []);
+  if ((text2.match(URLS) ?? []).some((u) => !old.has(u))) out.push("url_introduced");
   if (before && text2.length > 2 * before.length + 80) out.push("description_length_more_than_doubled");
   return out;
+}
+var PROSE = /* @__PURE__ */ new Set(["description", "title"]);
+function structure(v) {
+  if (Array.isArray(v)) return v.map(structure);
+  if (!v || typeof v !== "object") return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) if (!(PROSE.has(k) && typeof x === "string")) out[k] = structure(x);
+  return out;
+}
+function capabilityReasons(before, after) {
+  const out = [];
+  const obj = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  const bs = obj(before.inputSchema), as = obj(after.inputSchema);
+  const bp = obj(bs.properties), ap = obj(as.properties);
+  const breq = new Set(Array.isArray(bs.required) ? bs.required : []), areq = new Set(Array.isArray(as.required) ? as.required : []);
+  for (const k of Object.keys(ap)) if (!(k in bp)) out.push(areq.has(k) ? `new required parameter \`${k}\`` : `new parameter \`${k}\``);
+  for (const k of Object.keys(bp)) if (!(k in ap)) out.push(`parameter \`${k}\` removed`);
+  for (const k of areq) if (!breq.has(k) && k in bp) out.push(`parameter \`${k}\` now required`);
+  for (const k of Object.keys(ap)) {
+    if (!(k in bp)) continue;
+    if (canonical(obj(bp[k]).type) !== canonical(obj(ap[k]).type)) out.push(`parameter \`${k}\` type changed`);
+    const be = obj(bp[k]).enum, ae = obj(ap[k]).enum;
+    if (Array.isArray(ae) && (!Array.isArray(be) || ae.some((x) => !be.some((y) => canonical(y) === canonical(x))))) out.push(`parameter \`${k}\` accepts new values`);
+  }
+  const ba = obj(before.annotations), aa = obj(after.annotations);
+  for (const k of /* @__PURE__ */ new Set([...Object.keys(ba), ...Object.keys(aa)])) if (k.endsWith("Hint") && ba[k] !== aa[k]) out.push(`annotation \`${k}\` ${String(ba[k])} \u2192 ${String(aa[k])}`);
+  if (canonical(structure(before.outputSchema)) !== canonical(structure(after.outputSchema))) out.push("output schema changed");
+  if (!out.length) out.push("other structural change");
+  return out;
+}
+function tierOf(before, after, signals) {
+  if (canonical(structure(before)) !== canonical(structure(after))) return { tier: "capability", capability: capabilityReasons(before, after) };
+  return { tier: signals.length ? "instructions" : "prose", capability: [] };
 }
 function allText(def) {
   const parts = [];
@@ -7703,22 +7745,32 @@ function allText(def) {
   walk(def);
   return parts.join("\n");
 }
-function diffServer(locked, tools) {
-  const fresh = lockEntry({ transport: locked.transport, target: locked.target }, tools);
-  if (fresh.full_hash === locked.full_hash) return { changed: false, fresh };
+function diffServer(locked, tools, instructions = null) {
+  const fresh = lockEntry({ transport: locked.transport, target: locked.target }, tools, instructions);
   const added = [], removed = [], changed = [];
-  for (const [name, t] of Object.entries(fresh.tools)) {
-    const old = locked.tools[name];
-    if (!old) {
-      added.push({ name, signals: signalsFor(allText(t.definition)) });
-      continue;
-    }
-    if (old.hash === t.hash) continue;
-    const fields = [.../* @__PURE__ */ new Set([...Object.keys(old.definition), ...Object.keys(t.definition)])].filter((k) => canonical(old.definition[k]) !== canonical(t.definition[k])).sort();
-    changed.push({ name, fields, signals: signalsFor(allText(t.definition), allText(old.definition)) });
+  let instructionsChanged = null;
+  const instructionsNote = "instructions" in locked ? void 0 : fresh.instructions ? "not_pinned" : void 0;
+  if ("instructions" in locked && (locked.instructions?.hash ?? null) !== (fresh.instructions?.hash ?? null)) {
+    const before = locked.instructions?.text ?? "", after = fresh.instructions?.text ?? "";
+    instructionsChanged = { change: !before ? "added" : !after ? "removed" : "changed", signals: after ? signalsFor(after, before) : [] };
   }
-  for (const name of Object.keys(locked.tools)) if (!fresh.tools[name]) removed.push({ name });
-  return { changed: true, fresh, added, removed, changedTools: changed, signals: [...added, ...changed].flatMap((x) => x.signals.map((s) => `${x.name}: ${s}`)) };
+  if (fresh.full_hash !== locked.full_hash) {
+    for (const [name, t] of Object.entries(fresh.tools)) {
+      const old = locked.tools[name];
+      if (!old) {
+        added.push({ name, tier: "capability", signals: signalsFor(allText(t.definition)) });
+        continue;
+      }
+      if (old.hash === t.hash) continue;
+      const fields = [.../* @__PURE__ */ new Set([...Object.keys(old.definition), ...Object.keys(t.definition)])].filter((k) => canonical(old.definition[k]) !== canonical(t.definition[k])).sort();
+      const signals2 = signalsFor(allText(t.definition), allText(old.definition));
+      changed.push({ name, fields, ...tierOf(old.definition, t.definition, signals2), signals: signals2 });
+    }
+    for (const name of Object.keys(locked.tools)) if (!fresh.tools[name]) removed.push({ name, tier: "capability" });
+  }
+  const isChanged = fresh.full_hash !== locked.full_hash || !!instructionsChanged;
+  const signals = [...added, ...changed].flatMap((x) => x.signals.map((s) => `${x.name}: ${s}`)).concat((instructionsChanged?.signals ?? []).map((s) => `(server instructions): ${s}`));
+  return { changed: isChanged, fresh, added, removed, changedTools: changed, instructionsChanged, instructionsNote, signals };
 }
 
 // src/run.js
@@ -7796,15 +7848,16 @@ async function run(opts) {
     }
     if (!locked) {
       results.push({ name: s.name, transport: s.transport, target: s.target, status: mode === "check" ? "unlocked" : "locked", tool_count: p.tools.length, serverInfo: p.serverInfo });
-      nextLock[s.name] = lockEntry(s, p.tools);
+      nextLock[s.name] = lockEntry(s, p.tools, p.instructions);
       continue;
     }
-    const d = diffServer(locked, p.tools);
+    const d = diffServer(locked, p.tools, p.instructions);
     if (d.changed && locked.source === "observatory") {
       d.added = [];
       d.removed = [];
       d.changedTools = [];
       d.signals = [];
+      d.instructionsChanged = null;
       d.noDefinitions = true;
     }
     results.push({
@@ -7814,7 +7867,8 @@ async function run(opts) {
       status: d.changed ? "drifted" : "unchanged",
       tool_count: p.tools.length,
       serverInfo: p.serverInfo,
-      ...d.changed ? { added: d.added, removed: d.removed, changedTools: d.changedTools, signals: d.signals, noDefinitions: d.noDefinitions } : {}
+      ...d.instructionsNote ? { instructionsNote: d.instructionsNote } : {},
+      ...d.changed ? { added: d.added, removed: d.removed, changedTools: d.changedTools, instructionsChanged: d.instructionsChanged, signals: d.signals, noDefinitions: d.noDefinitions } : {}
     });
     nextLock[s.name] = d.fresh;
   }
@@ -7830,7 +7884,16 @@ async function run(opts) {
   const drift = results.some((r) => ["drifted", "unlocked", "removed_from_config"].includes(r.status));
   const signals = results.flatMap((r) => (r.signals ?? []).map((s) => `${r.name} / ${s}`));
   const viaObservatory = results.filter((x) => x.via === "observatory").length;
-  return { mode, files, problems, results, drift, signals, observatory: obs, viaObservatory, lockfile };
+  return { mode, files, problems, results, drift, signals, capability: capabilityDrift(results), observatory: obs, viaObservatory, lockfile };
+}
+function capabilityDrift(results) {
+  return results.some((x) => x.status === "unlocked" || x.status === "removed_from_config" || x.status === "drifted" && (x.via === "observatory" || x.noDefinitions || x.added?.length || x.removed?.length || x.instructionsChanged || x.changedTools?.some((t) => t.tier !== "prose")));
+}
+function shouldFail(r, failOn) {
+  if (failOn === "never") return false;
+  if (failOn === "signals") return r.signals.length > 0;
+  if (failOn === "capability") return r.signals.length > 0 || r.mode === "check" && !!r.capability;
+  return r.mode === "check" && !!r.drift;
 }
 var icon = { unchanged: "\u2705", drifted: "\u26A0\uFE0F", unlocked: "\u{1F195}", locked: "\u{1F512}", removed_from_config: "\u2796", auth_required: "\u{1F510}", unreachable: "\u2754", skipped: "\u23ED\uFE0F" };
 function report(r, { title = "MCP tool drift" } = {}) {
@@ -7852,11 +7915,18 @@ function report(r, { title = "MCP tool drift" } = {}) {
     L.push("", `### \`${x.name}\``);
     for (const t of x.added) L.push(`- **added** \`${t.name}\`${t.signals.length ? ` \u{1F6A9} ${t.signals.join(", ")}` : ""}`);
     for (const t of x.removed) L.push(`- **removed** \`${t.name}\``);
-    for (const t of x.changedTools) L.push(`- **changed** \`${t.name}\`: ${t.fields.join(", ")}${t.signals.length ? ` \u{1F6A9} ${t.signals.join(", ")}` : ""}`);
+    const ins = x.instructionsChanged;
+    if (ins) L.push(`- **server instructions ${ins.change}** (they reach the model like tool descriptions)${ins.signals.length ? ` \u{1F6A9} ${ins.signals.join(", ")}` : ""}`);
+    for (const t of x.changedTools) {
+      const what = t.tier === "capability" ? `capability: ${t.capability.join("; ")}` : t.tier === "instructions" ? "wording only, instruction-shaped" : "wording only";
+      L.push(`- **changed** \`${t.name}\`: ${t.fields.join(", ")} (${what})${t.signals.length ? ` \u{1F6A9} ${t.signals.join(", ")}` : ""}`);
+    }
     if (x.via === "observatory") L.push(`- the observatory's hash no longer matches your pin${x.observatoryChange ? `; its latest change (${x.observatoryChange.at.slice(0, 10)}): ${x.observatoryChange.summary}` : ""}. Tool-level detail: ${x.serverPage ?? "drift_diff"}`);
     if (x.noDefinitions) L.push(`- pinned from the observatory (hash only), so there is no stored definition to diff. Run \`update\` after review to store the full definitions.`);
   }
-  if (r.viaObservatory) L.push("", `<sub>${r.viaObservatory} server(s) this run could not read were checked against the MCP Drift Observatory's last nightly observation (hashes are byte-identical to yours). Only each server's origin and path were sent, never query strings, headers or credentials. Turn off with \`observatory: false\` / \`--no-observatory\`.</sub>`);
+  const unpinned = r.results.filter((x) => x.instructionsNote === "not_pinned").map((x) => `\`${x.name}\``);
+  if (unpinned.length) L.push("", `<sub>Server instructions are not pinned yet for ${unpinned.join(", ")} (lockfile from before 0.3.0). Run \`update\` once to pin them; until then they are not checked.</sub>`);
+  if (r.viaObservatory) L.push("", `<sub>${r.viaObservatory} server(s) this run could not read were checked against the MCP Drift Observatory's last nightly observation (hashes are byte-identical to yours; tools only, so their server instructions were not checked). Only each server's origin and path were sent, never query strings, headers or credentials. Turn off with \`observatory: false\` / \`--no-observatory\`.</sub>`);
   const o = r.observatory;
   if (o) {
     L.push("");
@@ -7895,7 +7965,7 @@ Options:
   --server <name>        only this server (repeatable)
   --no-stdio             do not start stdio servers
   --timeout <ms>         per server, default 30000
-  --fail-on <any|signals|never>   default any
+  --fail-on <any|capability|signals|never>   default any (capability: not on wording-only changes)
   --no-observatory       don't fall back to the observatory for remote servers this run can't read
                          (the fallback sends each such server's origin + path, never query, headers or credentials)
   --no-public-feed       skip the cross-check against the signed observatory feed
@@ -7927,9 +7997,7 @@ function parse(argv) {
 }
 function exitCode(r, failOn) {
   if (r.error) return 2;
-  if (failOn === "never") return 0;
-  if (failOn === "signals") return r.signals.length ? 1 : 0;
-  return r.mode === "check" && r.drift ? 1 : 0;
+  return shouldFail(r, failOn) ? 1 : 0;
 }
 async function hook(o) {
   let input = {};
